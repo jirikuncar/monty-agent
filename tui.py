@@ -524,7 +524,7 @@ class MontyTui(App[str | None]):
     .entry.code .error { color: $error; border-top: dashed $panel; }
     #cost { height: 1; padding: 0 1; color: $text-muted; }
     #status { height: 1; padding: 0 1; background: $panel; color: $text-muted; }
-    #prompt { height: 3; border-top: solid $panel-lighten-1; border-bottom: solid $panel-lighten-1; }
+    #prompt { height: auto; max-height: 12; border-top: solid $panel-lighten-1; border-bottom: solid $panel-lighten-1; }
     #prompt { border-title-align: right; border-title-color: $accent; border-title-style: bold; }
     #where { width: auto; padding: 0 1; color: $accent; text-style: bold; }
     #composer { border: none; height: auto; max-height: 10; padding: 0; background: $background; }
