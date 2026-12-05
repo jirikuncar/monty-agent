@@ -27,40 +27,79 @@ def scripted(*calls: tuple[str, dict]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-def test_tools_and_resources_are_files():
-    code = """
+def run_code(code: str, mcp_calls: str = 'files') -> dict:
+    model = scripted(('run_python', {'code': code}))
+    (result,) = json.loads(run(EXAMPLES / 'mcpfs_agent.py', prompt='go', model=model, mcp=MCP, mcp_calls=mcp_calls))
+    return result
+
+
+LISTING = """
 from pathlib import Path
 root = Path('/mcp/bookshop')
 tools = sorted([p.name for p in (root / 'tools').iterdir()])
 help = (root / 'tools' / 'get_stock').read_text()
 policy = (root / 'resources' / 'shop' / 'policies' / 'returns.md').read_text()
+"""
+
+
+def test_tools_are_called_by_writing_their_files():
+    code = (
+        LISTING
+        + """
+import json
+tool = root / 'tools' / 'get_stock'
+tool.write_text(json.dumps({'sku': 'BK-001'}))
+stock = json.loads((root / 'results' / 'get_stock').read_text())
+with open('/mcp/bookshop/tools/get_opening_hours', 'w') as f:
+    f.write('{"store_id": "BRN"}')
+hours = json.loads(Path('/mcp/bookshop/results/get_opening_hours').read_text())
+[tools, help, policy, stock, hours, tool.read_text() == help, sorted([p.name for p in (root / 'results').iterdir()])]
+"""
+    )
+    tools, help, policy, stock, hours, unchanged, results = eval(run_code(code)['output'])
+    assert 'get_stock' in tools and 'list_sales' in tools
+    assert "Path('/mcp/bookshop/tools/get_stock').write_text(json.dumps(arguments))" in help and '"sku"' in help
+    assert policy.startswith('# Returns')
+    assert set(stock) == {'PRG', 'BRN', 'VIE'}
+    assert hours.startswith('Mon-Sat')
+    assert unchanged
+    assert results == ['get_opening_hours', 'get_stock']
+
+
+def test_tools_are_called_with_run():
+    code = (
+        LISTING
+        + """
 stock = run('/mcp/bookshop/tools/get_stock', sku='BK-001')
 hours = run('/mcp/bookshop/tools/get_opening_hours', {'store_id': 'BRN'})
-[tools, help, policy, stock, hours]
+[help, stock, hours]
 """
-    model = scripted(('run_python', {'code': code}))
-    (result,) = json.loads(run(EXAMPLES / 'mcpfs_agent.py', prompt='go', model=model, mcp=MCP))
-    tools, help, policy, stock, hours = eval(result['output'])
-    assert 'get_stock' in tools and 'list_sales' in tools
-    assert "run('/mcp/bookshop/tools/get_stock'" in help and '"sku"' in help
-    assert policy.startswith('# Returns')
+    )
+    help, stock, hours = eval(run_code(code, 'run')['output'])
+    assert "run('/mcp/bookshop/tools/get_stock'" in help
     assert set(stock) == {'PRG', 'BRN', 'VIE'}
     assert hours.startswith('Mon-Sat')
 
 
 @pytest.mark.parametrize(
-    'code, error',
+    'code, mcp_calls, error',
     [
-        ("from pathlib import Path\nPath('/mcp/README.md').write_text('x')", 'PermissionError'),
-        ("run('/mcp/bookshop/tools/get_book', sku='nope')", "unknown sku 'nope'"),
-        ("run('/mcp/bookshop/README.md')", 'FileNotFoundError'),
+        ("from pathlib import Path\nPath('/mcp/README.md').write_text('x')", 'files', 'PermissionError'),
+        (
+            'from pathlib import Path\nPath(\'/mcp/bookshop/tools/get_book\').write_text(\'{"sku": "nope"}\')',
+            'files',
+            "OSError: Error executing tool get_book: unknown sku 'nope'",
+        ),
+        ("from pathlib import Path\nPath('/mcp/bookshop/tools/get_book').write_text('[1]')", 'files', 'JSON object'),
+        ("from pathlib import Path\nPath('/mcp/bookshop/results/get_book').read_text()", 'files', 'FileNotFoundError'),
+        ("from pathlib import Path\nPath('/mcp/bookshop/tools/get_book').write_text('{}')", 'run', 'PermissionError'),
+        ("run('/mcp/bookshop/tools/get_book', sku='nope')", 'run', "unknown sku 'nope'"),
+        ("run('/mcp/bookshop/README.md')", 'run', 'FileNotFoundError'),
+        ("run('/mcp/bookshop/tools/get_book')", 'files', 'NameError'),
     ],
 )
-def test_mount_is_read_only_and_errors_raise(code: str, error: str):
-    (result,) = json.loads(
-        run(EXAMPLES / 'mcpfs_agent.py', prompt='go', model=scripted(('run_python', {'code': code})), mcp=MCP)
-    )
-    assert error in result['error']
+def test_mount_is_read_only_and_errors_raise(code: str, mcp_calls: str, error: str):
+    assert error in run_code(code, mcp_calls)['error']
 
 
 def test_direct_agent_gets_mcp_tools_as_function_tools():

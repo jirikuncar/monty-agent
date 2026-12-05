@@ -3,7 +3,7 @@
 A proof of concept after [openai/mcpfs](https://github.com/openai/mcpfs), which mounts MCP servers as a read-only
 FUSE or virtio-fs filesystem: tools are executable scripts whose comment header is their help, resources and skills are
 files, and a `search` command greps the catalog. Here the same tree is served to Monty through its `os=` handler, so
-model-written code finds tools by listing directories and calls them from Python.
+model-written code finds tools by listing directories and calls them by writing files.
 
 ```sh
 uv run --extra mcpfs host.py examples/mcpfs_agent.py "Which 3 titles sold best in November 2026?" \
@@ -18,16 +18,18 @@ uv run --extra mcpfs bench/mcpfs_eval.py --model anthropic:claude-sonnet-5-5 --o
 | `/mcp/README.md`                                       | (none)                             | how to use the mount               |
 | `/mcp/<server>/tools/<name>`                           | `tools/<name>` (Bash script)       | description, argument and result JSON schemas |
 | `/mcp/<server>/resources/<scheme>/<authority>/<path>`  | `resources/<scheme>/<authority>/<path>` | resource contents, fetched on read |
-| `run('/mcp/<server>/tools/<name>', **args)`            | executing the script with `--name value` or JSON | the tool result as Python data; tool errors raise |
+| `/mcp/<server>/results/<name>`                         | (stdout of the script)             | JSON result of the tool's last call |
 
-Monty has no `exec`, so `run(path, ...)` is the execute bit: a host function that resolves the path to a tool and
-blocks until it returns, like the mcpfs script does. As in mcpfs, discovery runs once per mount, everything is
+Monty has no `exec`, so calling is a write: `Path(tool).write_text(json.dumps(args))` blocks until the tool returns
+(a tool error raises `OSError` with its message) and the result appears at `results/<name>`. `open(tool, 'w')` works
+too. `--mcp-calls run` swaps this for a host function, `run(path, **args)`, that returns the result. As in mcpfs, discovery runs once per mount, everything is
 read-only, `structuredContent` is preferred over the content blocks, and a single text block comes back as a string.
 Not ported: skills, `search`, xattrs, multi-server merged views, the resource cache and subscriptions.
 
 Code:
 
-- [`mcpfs.py`](../mcpfs.py): `McpFS`, the `os=` handler over an in-memory `OSAccess` tree of help files, plus `run`.
+- [`mcpfs.py`](../mcpfs.py): `McpFS`, the `os=` handler over an in-memory `OSAccess` tree of help and result files,
+  plus `run`.
   MCP clients live on their own thread and event loop, so the sandbox calls them synchronously.
 - [`host.py`](../host.py): `Sandbox(mcp={'name': 'stdio:...' | 'https://...'})` / `--mcp NAME=SPEC`. The mount and
   `run` reach only `run_python` child sandboxes; `host.mcp_tools()`/`host.mcp_call()` serve the direct baseline.
@@ -35,7 +37,28 @@ Code:
 - [`examples/mcp_direct_agent.py`](../examples/mcp_direct_agent.py): every MCP tool as a function tool (the usual
   Pydantic AI `MCPToolset` shape).
 - [`examples/mcp_bookshop.py`](../examples/mcp_bookshop.py): nine tools, two resources, 400 sales lines.
-- [`bench/mcpfs_eval.py`](../bench/mcpfs_eval.py): five tasks, both agents, checked against the server's own data.
+- [`bench/mcpfs_eval.py`](../bench/mcpfs_eval.py): five tasks; direct, `files` and `run` agents; answers checked
+  against the server's own data.
+
+## Calling: write a file, or `run()`
+
+openai/mcpfs keeps the tree read-only and calls a tool by executing its script; the helper passes arguments and reads
+the result through ioctls on its own open file descriptor, so "independent opens have independent state". Monty has
+no exec or ioctl, which leaves two shapes:
+
+| | write the tool file (default) | `run(path, **args)` |
+| --- | --- | --- |
+| API surface | only `pathlib`/`open`; nothing to learn beyond the README | one host function |
+| Arguments | JSON text, typed by the writer | Python kwargs |
+| Result | a second read plus `json.loads` | returned directly |
+| Errors | `OSError` on the write | the tool's message as an exception |
+| Concurrency | `results/<name>` is the last call's: two calls of one tool in `asyncio.gather` race | none |
+| Portability | the same code works against a real FUSE mount with a write-to-call driver | Monty-only |
+| Side effects | a write tool looks like any file write in review | an explicit call |
+
+The file shape is the more honest "filesystem as API" and needs no Monty-specific function; its costs are the extra
+read and the shared last-result file. A per-call result (`results/<name>/<n>`, or reading back through the same open
+handle as mcpfs does with its fd) would remove the race, at the price of a less obvious API.
 
 ## Pros
 

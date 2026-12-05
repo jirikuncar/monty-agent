@@ -1,4 +1,5 @@
-"""Same tasks, same MCP server, two agents: MCP tools as function tools, or mounted at /mcp for code to use.
+"""Same tasks, same MCP server, three agents: MCP tools as function tools, or mounted at /mcp for code to call by
+writing to the tool file (`files`) or with `run(path, **args)`.
 
 uv run --extra mcpfs bench/mcpfs_eval.py --model anthropic:claude-sonnet-5-5 --out bench/results
 """
@@ -18,7 +19,12 @@ from host import Sandbox
 
 ROOT = Path(__file__).parents[1]
 SERVER = ROOT / 'examples' / 'mcp_bookshop.py'
-AGENTS = {'direct': ROOT / 'examples' / 'mcp_direct_agent.py', 'mcpfs': ROOT / 'examples' / 'mcpfs_agent.py'}
+MCPFS_AGENT = ROOT / 'examples' / 'mcpfs_agent.py'
+AGENTS = {
+    'direct': (ROOT / 'examples' / 'mcp_direct_agent.py', {}),
+    'files': (MCPFS_AGENT, {'mcp_calls': 'files'}),
+    'run': (MCPFS_AGENT, {'mcp_calls': 'run'}),
+}
 
 
 def load_server():
@@ -92,12 +98,12 @@ def tasks() -> list[Task]:
 
 
 async def run_one(agent: str, task: Task, model: str, out: Path | None) -> dict:
-    sandbox = Sandbox(
-        model=model, mcp={'bookshop': f'stdio:{sys.executable} {SERVER}'}, agent_name=f'{agent}-{task.name}'
-    )
+    script, options = AGENTS[agent]
+    mcp = {'bookshop': f'stdio:{sys.executable} {SERVER}'}
+    sandbox = Sandbox(model=model, mcp=mcp, agent_name=f'{agent}-{task.name}', **options)
     started = time.monotonic()
     async with sandbox.session() as session:
-        await session.start(AGENTS[agent])
+        await session.start(script)
         try:
             output, error = str(await session.send(task.prompt)), None
             usage = await session.usage()

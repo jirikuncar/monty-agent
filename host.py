@@ -227,6 +227,8 @@ class Sandbox:
     mcp: dict[str, str] = field(default_factory=dict)
     """MCP servers by name (`stdio:<command>` or a URL): mounted at `/mcp/<name>` in `run_python` sandboxes, and
     listed by `host.mcp_tools` for direct tool calls."""
+    mcp_calls: Literal['files', 'run'] = 'files'
+    """How sandbox code calls an MCP tool: write its arguments to the tool file, or `run(path, **arguments)`."""
 
     def host_module(self, pool: Any = None, mcp: Any = None) -> ExternalModule:
         def prepare(model: str | None, messages: list[dict], params: dict):
@@ -256,7 +258,9 @@ class Sandbox:
                 log(f'run_python {len(code)} chars')
             stdout = CollectString(max_bytes=CHILD_OUTPUT_BYTES)
             checkout = {'ephemeral': True} if self.remote else {}
-            mounted = {'os': mcp, 'external_lookup': {'run': mcp.run}} if mcp else {}
+            mounted = {'os': mcp} if mcp else {}
+            if mcp and mcp.mode == 'run':
+                mounted['external_lookup'] = {'run': mcp.run}
             with logfire.span('child sandbox', code=code, **execute_tool('run_python')) as span:
                 try:
                     async with pool.checkout(script_name='child.py', limits=CHILD_LIMITS, **checkout) as child:
@@ -335,7 +339,7 @@ class AgentSession:
         if self.sandbox.mcp:
             from mcpfs import McpFS  # the `mcpfs` extra
 
-            self.mcp = await self._stack.enter_async_context(McpFS(self.sandbox.mcp))
+            self.mcp = await self._stack.enter_async_context(McpFS(self.sandbox.mcp, self.sandbox.mcp_calls))
         host = self.sandbox.host_module(pool, self.mcp)
         self._session: AsyncMontySession = await self._stack.enter_async_context(
             pool.checkout(limits=self.sandbox.limits, external_modules={'host': host})
@@ -505,6 +509,7 @@ async def cli(args: argparse.Namespace) -> Any:
         limits=ResourceLimits(max_memory=100_000_000, max_feed_duration_secs=30),
         remote=args.remote,
         mcp=dict(spec.split('=', 1) for spec in args.mcp),
+        mcp_calls=args.mcp_calls,
         ask=ask_stdin if args.ask == 'stdin' else None,
     )
     key = os.environ.get('MONTY_AGENT_KEY', '').encode() or None
@@ -561,6 +566,12 @@ def main() -> None:
         default=[],
         metavar='NAME=SPEC',
         help="MCP server for /mcp/NAME in run_python: 'stdio:<command>' or a Streamable HTTP URL",
+    )
+    parser.add_argument(
+        '--mcp-calls',
+        choices=['files', 'run'],
+        default='files',
+        help='call MCP tools by writing JSON to the tool file (default), or with run(path, **arguments)',
     )
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args()
