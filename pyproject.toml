@@ -24,6 +24,11 @@ dependencies = [
 [project.optional-dependencies]
 remote = ["logfire[agent-sandboxes]>=5.5.0"]
 tui = ["logfire[agent-sandboxes]>=5.5.0", "httpx>=0.28", "textual>=6.0", "watchfiles>=1.0"]
+mcpfs = [
+    "mcp>=2.3.0",
+    # 51.x ships `_rust.abi3t-<platform>.so` for cp315, which CPython 3.15.0b4 does not load.
+    "cryptography>=46,<51",
+]
 
 [project.urls]
 Repository = "https://github.com/jirikuncar/monty-agent"
@@ -39,7 +44,7 @@ build-backend = "hatchling.build"
 # Flat modules; `sandbox/` and `examples/` ship next to them, where `host.SANDBOX_DIR` and the TUI's default
 # `--script` look for them.
 [tool.hatch.build.targets.wheel]
-only-include = ["host.py", "oauth.py", "trace_store.py", "tui.py", "sandbox", "examples"]
+only-include = ["host.py", "mcpfs.py", "oauth.py", "trace_store.py", "tui.py", "sandbox", "examples"]
 
 [dependency-groups]
 dev = [
