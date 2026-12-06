@@ -228,7 +228,7 @@ class Sandbox:
     """MCP servers by name (`stdio:<command>` or a URL): mounted at `/mcp/<name>` in `run_python` sandboxes, and
     listed by `host.mcp_tools` for direct tool calls."""
     mcp_calls: Literal['files', 'run'] = 'files'
-    """How sandbox code calls an MCP tool: write its arguments to the tool file, or `run(path, **arguments)`."""
+    """How sandbox code calls an MCP tool: one `open(tool, 'wb+')` per call, or `run(path, **arguments)`."""
 
     def host_module(self, pool: Any = None, mcp: Any = None) -> ExternalModule:
         def prepare(model: str | None, messages: list[dict], params: dict):
@@ -571,7 +571,7 @@ def main() -> None:
         '--mcp-calls',
         choices=['files', 'run'],
         default='files',
-        help='call MCP tools by writing JSON to the tool file (default), or with run(path, **arguments)',
+        help="call an MCP tool per open(tool, 'wb+') (default), or with run(path, **arguments)",
     )
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args()

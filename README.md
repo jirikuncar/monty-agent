@@ -102,8 +102,9 @@ brings them back; `read-write` writes to disk and `overlay` drops writes after e
 ## MCP servers as files
 
 `--mcp NAME=SPEC` mounts an MCP server at `/mcp/NAME` in `run_python` sandboxes, after
-[openai/mcpfs](https://github.com/openai/mcpfs): tools are help files called with `run(path, **args)`, resources are
-files. Design, pros and cons, and a comparison with direct tool calls: [docs/mcpfs.md](docs/mcpfs.md).
+[openai/mcpfs](https://github.com/openai/mcpfs): tools are help files, and each `open(tool, 'wb+')` is one call
+(write the JSON arguments, seek back, read the result); resources are files. Design, pros and cons, and a comparison
+with direct tool calls: [docs/mcpfs.md](docs/mcpfs.md).
 
 ## The Pydantic AI subset
 

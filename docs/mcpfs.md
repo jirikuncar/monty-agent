@@ -18,18 +18,27 @@ uv run --extra mcpfs bench/mcpfs_eval.py --model anthropic:claude-sonnet-5-5 --o
 | `/mcp/README.md`                                       | (none)                             | how to use the mount               |
 | `/mcp/<server>/tools/<name>`                           | `tools/<name>` (Bash script)       | description, argument and result JSON schemas |
 | `/mcp/<server>/resources/<scheme>/<authority>/<path>`  | `resources/<scheme>/<authority>/<path>` | resource contents, fetched on read |
-| `/mcp/<server>/results/<name>`                         | (stdout of the script)             | JSON result of the tool's last call |
+| `open(tool, 'wb+')`: write, `seek(0)`, read             | execute the script; its helper's fd carries arguments and result | the JSON result of this call |
 
-Monty has no `exec`, so calling is a write: `Path(tool).write_text(json.dumps(args))` blocks until the tool returns
-(a tool error raises `OSError` with its message) and the result appears at `results/<name>`. `open(tool, 'w')` works
-too. `--mcp-calls run` swaps this for a host function, `run(path, **args)`, that returns the result. As in mcpfs, discovery runs once per mount, everything is
+Monty has no `exec`, so a call is one read-write open of the tool file:
+
+```python
+with open('/mcp/bookshop/tools/get_stock', 'wb+') as f:
+    f.write(json.dumps({'sku': 'BK-001'}).encode())
+    f.seek(0)
+    stock = json.loads(f.read())
+```
+
+The open gets a call of its own; the first read runs the tool (a tool error raises `OSError` with its message) and
+later reads of that handle return the same result. Reading the tool file with plain `open`/`read_text` still gives its
+help. `--mcp-calls run` swaps this for a host function, `run(path, **args)`, that returns the result. As in mcpfs, discovery runs once per mount, everything is
 read-only, `structuredContent` is preferred over the content blocks, and a single text block comes back as a string.
 Not ported: skills, `search`, xattrs, multi-server merged views, the resource cache and subscriptions.
 
 Code:
 
-- [`mcpfs.py`](../mcpfs.py): `McpFS`, the `os=` handler over an in-memory `OSAccess` tree of help and result files,
-  plus `run`.
+- [`mcpfs.py`](../mcpfs.py): `McpFS`, the `os=` handler over an in-memory `OSAccess` tree of help files, per-open
+  calls, and `run`.
   MCP clients live on their own thread and event loop, so the sandbox calls them synchronously.
 - [`host.py`](../host.py): `Sandbox(mcp={'name': 'stdio:...' | 'https://...'})` / `--mcp NAME=SPEC`. The mount and
   `run` reach only `run_python` child sandboxes; `host.mcp_tools()`/`host.mcp_call()` serve the direct baseline.
@@ -40,25 +49,26 @@ Code:
 - [`bench/mcpfs_eval.py`](../bench/mcpfs_eval.py): five tasks; direct, `files` and `run` agents; answers checked
   against the server's own data.
 
-## Calling: write a file, or `run()`
+## Calling: a read-write open, or `run()`
 
-openai/mcpfs keeps the tree read-only and calls a tool by executing its script; the helper passes arguments and reads
-the result through ioctls on its own open file descriptor, so "independent opens have independent state". Monty has
-no exec or ioctl, which leaves two shapes:
+openai/mcpfs keeps the tree read-only and calls a tool by executing its script: the `mcpfs` helper opens the script
+and passes arguments and results through ioctls (`APPEND`, `RUN`, `NEXT`) on that file descriptor, and "independent
+opens have independent state". The `wb+` open is the same contract without exec or ioctl: Monty hands the host a
+handle path for each open, so the host mints `/mcp/<server>/calls/<tool>/<n>` per open and keys the call on it.
 
-| | write the tool file (default) | `run(path, **args)` |
+It needs Monty 1.7.0 (`Path.write_bytes_at` and returned handle paths); text update modes (`r+`, `w+`) are still
+rejected upstream ("update modes ('+') are not yet supported", `crates/monty-types/src/file_mode.rs`), so the mode is
+binary. Monty reports no close, so the host keeps the last 1,024 calls.
+
+| | `open(tool, 'wb+')` (default) | `run(path, **args)` |
 | --- | --- | --- |
-| API surface | only `pathlib`/`open`; nothing to learn beyond the README | one host function |
-| Arguments | JSON text, typed by the writer | Python kwargs |
-| Result | a second read plus `json.loads` | returned directly |
-| Errors | `OSError` on the write | the tool's message as an exception |
-| Concurrency | `results/<name>` is the last call's: two calls of one tool in `asyncio.gather` race | none |
-| Portability | the same code works against a real FUSE mount with a write-to-call driver | Monty-only |
-| Side effects | a write tool looks like any file write in review | an explicit call |
-
-The file shape is the more honest "filesystem as API" and needs no Monty-specific function; its costs are the extra
-read and the shared last-result file. A per-call result (`results/<name>/<n>`, or reading back through the same open
-handle as mcpfs does with its fd) would remove the race, at the price of a less obvious API.
+| API surface | only `open`; nothing to learn beyond the README | one host function |
+| Arguments | JSON bytes, typed by the writer | Python kwargs |
+| Result | `seek(0)`, read, `json.loads` | returned directly |
+| Errors | `OSError` on the read | the tool's message as an exception |
+| Concurrency | one call per open; concurrent calls never mix | none |
+| Portability | the same code works against a FUSE mount whose driver calls on read | Monty-only |
+| Side effects | a write tool looks like any file read in review | an explicit call |
 
 ## Pros
 

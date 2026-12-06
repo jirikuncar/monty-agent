@@ -4,12 +4,11 @@
     /mcp/<server>/tools/<tool>                          help: description, argument and result schemas
     /mcp/<server>/resources/<scheme>/<authority>/<path> resource contents, fetched on read
 
-    /mcp/<server>/results/<tool>                        JSON result of the last call, after one
-
-Monty cannot execute files. By default a tool is called by writing its JSON arguments to the tool file, which blocks
-until the tool returns, and its result is read from `results/<tool>` (`calls='files'`). With `calls='run'`,
-`run(path, **args)` returns the result instead, closer to executing an mcpfs tool script. Discovery runs once per mount, like mcpfs; resources are read lazily. The MCP clients
-live on a thread of their own, so the sandbox can call them synchronously.
+Monty cannot execute files. By default (`calls='files'`) each `open(tool, 'wb+')` is one call with state of its own,
+like an mcpfs tool's file descriptor: write the JSON arguments, seek back, and the first read runs the tool and returns
+its JSON result. With `calls='run'`, `run(path, **args)` returns the result instead. Discovery runs once per mount,
+like mcpfs; resources are read lazily. The MCP clients live on a thread of their own, so the sandbox can call them
+synchronously.
 """
 
 import asyncio
@@ -27,16 +26,15 @@ from urllib.parse import quote, urlsplit
 
 from mcp import Client, StdioServerParameters
 from mcp.types import CallToolResult, TextContent, TextResourceContents
-from pydantic_monty import NOT_HANDLED, MemoryFile, MontyFileHandle, OSAccess
+from pydantic_monty import NOT_HANDLED, MemoryFile, MontyFileHandle, OSAccess, StatResult
 from pydantic_monty.os_access import path_from_arg
 
 ROOT = PurePosixPath('/mcp')
 READS = ('Path.read_text', 'Path.read_bytes')
+CALL_WRITES = ('Path.write_text', 'Path.write_bytes', 'Path.append_text', 'Path.append_bytes', 'Path.write_bytes_at')
+OPEN_HANDLES = 1024
 WRITES = (
-    'Path.write_text',
-    'Path.write_bytes',
-    'Path.append_text',
-    'Path.append_bytes',
+    *CALL_WRITES,
     'Path.mkdir',
     'Path.unlink',
     'Path.rmdir',
@@ -54,13 +52,15 @@ MCP servers mounted as files. Each `<server>/` directory has:
 Servers: {servers}
 """
 CALLS: dict[Calls, str] = {
-    'files': """- `results/<name>`: the JSON result of the tool's last call.
+    'files': """
+Call a tool by opening its file for reading and writing: write a JSON object of its arguments, seek back to the start
+and read. The read runs the tool and returns its JSON result, or raises `OSError` with the tool's message. Each open
+is one call, so calls never see each other's results:
 
-Call a tool by writing a JSON object of its arguments to its file; the write returns once the tool has run, and
-raises `OSError` with the tool's message if it failed. Then read the result:
-
-    Path('/mcp/<server>/tools/<name>').write_text(json.dumps({'arg': value}))
-    result = json.loads(Path('/mcp/<server>/results/<name>').read_text())
+    with open('/mcp/<server>/tools/<name>', 'wb+') as f:
+        f.write(json.dumps({'arg': value}).encode())
+        f.seek(0)
+        result = json.loads(f.read())
 
 Nothing else here is writable.
 """,
@@ -70,7 +70,7 @@ It returns the tool's result as Python data; a tool error raises. Everything her
 """,
 }
 USAGE: dict[Calls, str] = {
-    'files': "Usage: Path('{path}').write_text(json.dumps(arguments)), then read {result}",
+    'files': "Usage: open('{path}', 'wb+'): write JSON arguments, seek(0), read the JSON result",
     'run': "Usage: run('{path}', **arguments)",
 }
 
@@ -92,16 +92,12 @@ def resource_path(uri: str) -> PurePosixPath:
 
 
 def tool_help(path: PurePosixPath, tool: Any, calls: Calls) -> str:
-    usage = USAGE[calls].format(path=path, result=result_path(path))
+    usage = USAGE[calls].format(path=path)
     lines = [tool.name, '', tool.description or '(no description)', '', usage, '']
     lines += ['Arguments (JSON schema):', json.dumps(tool.input_schema, indent=2)]
     if output := unwrapped_schema(tool.output_schema):
         lines += ['', 'Returns (JSON schema):', json.dumps(output, indent=2)]
     return '\n'.join(lines) + '\n'
-
-
-def result_path(tool: PurePosixPath) -> PurePosixPath:
-    return tool.parent.parent / 'results' / tool.name
 
 
 def unwrapped_schema(schema: dict | None) -> dict | None:
@@ -124,6 +120,16 @@ def result_value(result: CallToolResult, wrapped: bool) -> Any:
 
 
 @dataclass
+class Call:
+    """One `open(tool, 'wb+')`: the arguments written so far, then the result its first read fetched."""
+
+    server: str
+    tool: str
+    arguments: bytearray = field(default_factory=bytearray)
+    result: bytes | None = None
+
+
+@dataclass
 class Mounted:
     client: Client
     tools: dict[str, Any] = field(default_factory=dict)
@@ -138,6 +144,8 @@ class McpFS:
         self.mode = calls
         self.servers: dict[str, Mounted] = {}
         self.calls: list[dict[str, Any]] = []
+        self._open: dict[PurePosixPath, Call] = {}
+        self._opened = 0
         self._fs: OSAccess | None = None
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name='mcpfs', daemon=True)
@@ -225,13 +233,13 @@ class McpFS:
         target = path_from_arg(args[0]) if args else None
         if not isinstance(target, PurePosixPath) or not (target == ROOT or target.is_relative_to(ROOT)):
             return NOT_HANDLED
-        tool = self._tool(target) if self.mode == 'files' else None
-        if tool and name == 'open' and any(m in str(args[1]) for m in 'wa'):
-            return MontyFileHandle(str(target), args[1])
-        if tool and name in ('Path.write_text', 'Path.write_bytes', 'Path.append_text', 'Path.append_bytes'):
-            return self._write_call(target, *tool, args[1])
+        if self.mode == 'files' and (call := self._open.get(target)):
+            return self._handle_call(target, call, name, args)
+        if self.mode == 'files' and name == 'open' and (tool := self._tool(target)):
+            return self._open_call(target, *tool, args[1])
         if name in WRITES:
-            raise PermissionError(f'{target} is read-only')
+            hint = ": open it with 'wb+' to call it" if self.mode == 'files' and self._tool(target) else ''
+            raise PermissionError(f'{target} is read-only{hint}')
         if name in READS and (uri := self._resource(target)):
             return self._sync(self._read_resource(target, uri, text=name == 'Path.read_text'))
         return self._fs(name=name, args=args, kwargs=kwargs or {}, is_async=False)
@@ -242,23 +250,50 @@ class McpFS:
             return parts[0], parts[2]
         return None
 
-    def _write_call(self, path: PurePosixPath, server: str, tool: str, data: str | bytes) -> int:
-        """Call the tool with the JSON object written; its result becomes `results/<tool>`."""
-        text = data.decode() if isinstance(data, bytes) else data
+    def _open_call(self, path: PurePosixPath, server: str, tool: str, mode: str) -> MontyFileHandle:
+        """A `+` open starts a call under a path of its own, which Monty passes back with every read and write."""
+        if '+' not in mode:
+            if 'r' in mode:
+                return self._fs(name='open', args=(path, mode), kwargs={}, is_async=False)
+            raise PermissionError(f"{path} is a tool: open it with 'wb+' to call it")
+        self._opened += 1
+        handle = path.parent.parent / 'calls' / tool / str(self._opened)
+        self._open[handle] = Call(server, tool)
+        while len(self._open) > OPEN_HANDLES:  # Monty reports no close
+            del self._open[next(iter(self._open))]
+        return MontyFileHandle(str(handle), mode)
+
+    def _handle_call(self, path: PurePosixPath, call: Call, name: str, args: tuple) -> Any:
+        if name in CALL_WRITES:
+            if call.result is not None:
+                raise PermissionError(f'{call.tool} has run; open the tool again for another call')
+            data = args[-1].encode() if isinstance(args[-1], str) else args[-1]
+            offset = args[1] if name == 'Path.write_bytes_at' else len(call.arguments)
+            call.arguments[offset : offset + len(data)] = data
+            return len(data)
+        if name in READS:
+            if call.result is None:
+                call.result = json.dumps(self._run_call(path, call)).encode()
+            return call.result.decode() if name == 'Path.read_text' else call.result
+        if name == 'Path.stat':
+            return StatResult.file_stat(len(call.result if call.result is not None else call.arguments), 0o600)
+        if name in ('Path.exists', 'Path.is_file'):
+            return True
+        if name in ('Path.is_dir', 'Path.is_symlink'):
+            return False
+        raise PermissionError(f'{name} is not supported on a tool call')
+
+    def _run_call(self, path: PurePosixPath, call: Call) -> Any:
         try:
-            arguments = json.loads(text) if text.strip() else {}
+            arguments = json.loads(call.arguments) if call.arguments.strip() else {}
         except json.JSONDecodeError as e:
-            raise ValueError(f'write a JSON object of arguments to {path}: {e}') from None
+            raise ValueError(f'write a JSON object of arguments to {call.tool}: {e}') from None
         if not isinstance(arguments, dict):
-            raise TypeError(f'write a JSON object of arguments to {path}, not {type(arguments).__name__}')
+            raise TypeError(f'write a JSON object of arguments to {call.tool}, not {type(arguments).__name__}')
         try:
-            result = self._sync(self._call(server, tool, arguments))
+            return self._sync(self._call(call.server, call.tool, arguments))
         except RuntimeError as e:
             raise OSError(str(e)) from None
-        target = result_path(path)
-        self._fs.path_mkdir(target.parent, parents=True, exist_ok=True)
-        self._fs.path_write_text(target, json.dumps(result))
-        return len(data)
 
     def _resource(self, path: PurePosixPath) -> str | None:
         server = path.relative_to(ROOT).parts[0] if path != ROOT else None

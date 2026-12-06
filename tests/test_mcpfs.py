@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -12,7 +13,15 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from host import run
 
 EXAMPLES = Path(__file__).parents[1] / 'examples'
+SERVER = EXAMPLES / 'mcp_bookshop.py'
 MCP = {'bookshop': f'stdio:{sys.executable} {EXAMPLES / "mcp_bookshop.py"}'}
+
+
+def load_server():
+    spec = importlib.util.spec_from_file_location('mcp_bookshop', SERVER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def scripted(*calls: tuple[str, dict]) -> FunctionModel:
@@ -42,28 +51,37 @@ policy = (root / 'resources' / 'shop' / 'policies' / 'returns.md').read_text()
 """
 
 
-def test_tools_are_called_by_writing_their_files():
+def test_each_open_of_a_tool_is_one_call():
     code = (
         LISTING
         + """
 import json
-tool = root / 'tools' / 'get_stock'
-tool.write_text(json.dumps({'sku': 'BK-001'}))
-stock = json.loads((root / 'results' / 'get_stock').read_text())
-with open('/mcp/bookshop/tools/get_opening_hours', 'w') as f:
-    f.write('{"store_id": "BRN"}')
-hours = json.loads(Path('/mcp/bookshop/results/get_opening_hours').read_text())
-[tools, help, policy, stock, hours, tool.read_text() == help, sorted([p.name for p in (root / 'results').iterdir()])]
+a = open('/mcp/bookshop/tools/get_stock', 'wb+')
+b = open('/mcp/bookshop/tools/get_stock', 'wb+')
+a.write(b'{"sku": ')
+b.write(json.dumps({'sku': 'BK-002'}).encode())
+a.write(b'"BK-001"}')
+a.seek(0)
+b.seek(0)
+stocks = [json.loads(a.read()), json.loads(b.read())]
+a.seek(0)
+again = json.loads(a.read()) == stocks[0]
+with open('/mcp/bookshop/tools/get_opening_hours', 'wb+') as f:
+    f.write(b'{"store_id": "BRN"}')
+    f.seek(0)
+    hours = json.loads(f.read())
+[tools, help, policy, stocks, again, hours, (root / 'tools' / 'get_stock').read_text() == help]
 """
     )
-    tools, help, policy, stock, hours, unchanged, results = eval(run_code(code)['output'])
+    tools, help, policy, stocks, again, hours, unchanged = eval(run_code(code)['output'])
     assert 'get_stock' in tools and 'list_sales' in tools
-    assert "Path('/mcp/bookshop/tools/get_stock').write_text(json.dumps(arguments))" in help and '"sku"' in help
+    assert "open('/mcp/bookshop/tools/get_stock', 'wb+')" in help and '"sku"' in help
     assert policy.startswith('# Returns')
-    assert set(stock) == {'PRG', 'BRN', 'VIE'}
+    shop = load_server()
+    assert stocks == [shop.STOCK['BK-001'], shop.STOCK['BK-002']]
+    assert again
     assert hours.startswith('Mon-Sat')
     assert unchanged
-    assert results == ['get_opening_hours', 'get_stock']
 
 
 def test_tools_are_called_with_run():
@@ -81,17 +99,22 @@ hours = run('/mcp/bookshop/tools/get_opening_hours', {'store_id': 'BRN'})
     assert hours.startswith('Mon-Sat')
 
 
+CALL = "f = open('/mcp/bookshop/tools/get_book', 'wb+')\nf.write({args!r})\nf.seek(0)\nf.read()\n"
+
+
 @pytest.mark.parametrize(
     'code, mcp_calls, error',
     [
         ("from pathlib import Path\nPath('/mcp/README.md').write_text('x')", 'files', 'PermissionError'),
+        (CALL.format(args=b'{"sku": "nope"}'), 'files', "OSError: Error executing tool get_book: unknown sku 'nope'"),
+        (CALL.format(args=b'[1]'), 'files', 'JSON object'),
+        (CALL.format(args=b'{"sku": "BK-001"}') + "f.write(b'{}')", 'files', 'has run'),
         (
-            'from pathlib import Path\nPath(\'/mcp/bookshop/tools/get_book\').write_text(\'{"sku": "nope"}\')',
+            "from pathlib import Path\nPath('/mcp/bookshop/tools/get_book').write_text('{}')",
             'files',
-            "OSError: Error executing tool get_book: unknown sku 'nope'",
+            "open it with 'wb+'",
         ),
-        ("from pathlib import Path\nPath('/mcp/bookshop/tools/get_book').write_text('[1]')", 'files', 'JSON object'),
-        ("from pathlib import Path\nPath('/mcp/bookshop/results/get_book').read_text()", 'files', 'FileNotFoundError'),
+        ("open('/mcp/bookshop/tools/get_book', 'w')", 'files', "open it with 'wb+'"),
         ("from pathlib import Path\nPath('/mcp/bookshop/tools/get_book').write_text('{}')", 'run', 'PermissionError'),
         ("run('/mcp/bookshop/tools/get_book', sku='nope')", 'run', "unknown sku 'nope'"),
         ("run('/mcp/bookshop/README.md')", 'run', 'FileNotFoundError'),
