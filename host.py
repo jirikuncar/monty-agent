@@ -224,8 +224,13 @@ class Sandbox:
     """Answers `host.ask_user`; without it a checkpointed turn suspends at the question instead."""
     agent_name: str | None = None
     """`gen_ai.agent.name` of its turns; the script's name once one is started, else `monty-agent`."""
+    mcp: dict[str, str] = field(default_factory=dict)
+    """MCP servers by name (`stdio:<command>` or a URL): mounted at `/mcp/<name>` in `run_python` sandboxes, and
+    listed by `host.mcp_tools` for direct tool calls."""
+    mcp_calls: Literal['files', 'run'] = 'files'
+    """How sandbox code calls an MCP tool: one `open(tool, 'wb+')` per call, or `run(path, **arguments)`."""
 
-    def host_module(self, pool: Any = None) -> ExternalModule:
+    def host_module(self, pool: Any = None, mcp: Any = None) -> ExternalModule:
         def prepare(model: str | None, messages: list[dict], params: dict):
             resolved = resolve_model(self.model or model or 'test')
             if self.verbose:
@@ -253,10 +258,13 @@ class Sandbox:
                 log(f'run_python {len(code)} chars')
             stdout = CollectString(max_bytes=CHILD_OUTPUT_BYTES)
             checkout = {'ephemeral': True} if self.remote else {}
+            mounted = {'os': mcp} if mcp else {}
+            if mcp and mcp.mode == 'run':
+                mounted['external_lookup'] = {'run': mcp.run}
             with logfire.span('child sandbox', code=code, **execute_tool('run_python')) as span:
                 try:
                     async with pool.checkout(script_name='child.py', limits=CHILD_LIMITS, **checkout) as child:
-                        output = await child.feed_run(code, inputs=inputs, print_callback=stdout)
+                        output = await child.feed_run(code, inputs=inputs, print_callback=stdout, **mounted)
                     result = {'output': repr(output), 'stdout': stdout.output}
                 except MontyError as error:
                     result = {'error': f'{type(error).__name__}: {error}', 'stdout': stdout.output}
@@ -279,6 +287,9 @@ class Sandbox:
         }
         if pool is not None:
             functions['run_python'] = run_python
+        if mcp is not None:
+            functions['mcp_tools'] = mcp.tool_definitions
+            functions['mcp_call'] = mcp.call
         return ExternalModule(functions)
 
     def mounts(self) -> list[MountDir]:
@@ -324,8 +335,14 @@ class AgentSession:
         self._mounts = [self._stack.enter_context(m) for m in self.sandbox.mounts()]
         self._set_files(self.sandbox.seed_files())
         pool = await self._stack.enter_async_context(self._pool())
+        self.mcp = None
+        if self.sandbox.mcp:
+            from mcpfs import McpFS  # the `mcpfs` extra
+
+            self.mcp = await self._stack.enter_async_context(McpFS(self.sandbox.mcp, self.sandbox.mcp_calls))
+        host = self.sandbox.host_module(pool, self.mcp)
         self._session: AsyncMontySession = await self._stack.enter_async_context(
-            pool.checkout(limits=self.sandbox.limits, external_modules={'host': self.sandbox.host_module(pool)})
+            pool.checkout(limits=self.sandbox.limits, external_modules={'host': host})
         )
         return self
 
@@ -380,6 +397,10 @@ class AgentSession:
             call_id = snapshot.call_id
             snapshot = await snapshot.resume({'future': ...})
             return record_turn(span, await self._drive(snapshot, checkpoints, suspend_at, {call_id: answer}))
+
+    async def usage(self) -> dict[str, int]:
+        """Requests and tokens of the last turn."""
+        return await self._feed('result.usage()', {})
 
     async def history(self) -> list[dict]:
         return await self._feed('dump_messages(history)', {})
@@ -487,6 +508,8 @@ async def cli(args: argparse.Namespace) -> Any:
         verbose=args.verbose,
         limits=ResourceLimits(max_memory=100_000_000, max_feed_duration_secs=30),
         remote=args.remote,
+        mcp=dict(spec.split('=', 1) for spec in args.mcp),
+        mcp_calls=args.mcp_calls,
         ask=ask_stdin if args.ask == 'stdin' else None,
     )
     key = os.environ.get('MONTY_AGENT_KEY', '').encode() or None
@@ -537,6 +560,19 @@ def main() -> None:
         help='answer `host.ask_user` on stdin, or suspend at the question (needs --checkpoints)',
     )
     parser.add_argument('--answer', help='reply to the question a --resume checkpoint was suspended at')
+    parser.add_argument(
+        '--mcp',
+        action='append',
+        default=[],
+        metavar='NAME=SPEC',
+        help="MCP server for /mcp/NAME in run_python: 'stdio:<command>' or a Streamable HTTP URL",
+    )
+    parser.add_argument(
+        '--mcp-calls',
+        choices=['files', 'run'],
+        default='files',
+        help="call an MCP tool per open(tool, 'wb+') (default), or with run(path, **arguments)",
+    )
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args()
     if not args.resume and not (args.script and args.prompt):

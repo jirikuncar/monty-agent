@@ -268,8 +268,11 @@ class Tool:
     description: str
     takes_ctx: bool
     max_retries: int
+    schema: dict | None = None
 
     def definition(self):
+        if self.schema is not None:
+            return {'name': self.name, 'description': self.description, 'parameters_json_schema': self.schema}
         hints = typing.get_type_hints(self.function)
         params = {p: h for p, h in hints.items() if p != 'return' and _type_name(h) != 'RunContext'}
         schema = _object_schema(params)
@@ -323,19 +326,19 @@ class Agent:
         self.output_retries = retries if output_retries is None else output_retries
         self.tools = {}
 
-    def tool(self, func=None, *, name=None, description='', retries=None):
-        """Register a tool whose first argument is a `RunContext`."""
-        return self._register(func, True, name, description, retries)
+    def tool(self, func=None, *, name=None, description='', retries=None, schema=None):
+        """Register a tool whose first argument is a `RunContext`; `schema` replaces the one from type hints."""
+        return self._register(func, True, name, description, retries, schema)
 
-    def tool_plain(self, func=None, *, name=None, description='', retries=None):
-        return self._register(func, False, name, description, retries)
+    def tool_plain(self, func=None, *, name=None, description='', retries=None, schema=None):
+        return self._register(func, False, name, description, retries, schema)
 
-    def _register(self, func, takes_ctx, name, description, retries):
+    def _register(self, func, takes_ctx, name, description, retries, schema=None):
         if func is None:
-            return lambda f: self._register(f, takes_ctx, name, description, retries)
+            return lambda f: self._register(f, takes_ctx, name, description, retries, schema)
         tool_name = name or _function_name(func)
         max_retries = self.retries if retries is None else retries
-        self.tools[tool_name] = Tool(func, tool_name, description, takes_ctx, max_retries)
+        self.tools[tool_name] = Tool(func, tool_name, description, takes_ctx, max_retries, schema)
         return func
 
     def run_sync(self, user_prompt, *, deps=None, message_history=None, max_steps=20):
